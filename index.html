@@ -212,7 +212,9 @@ $("scanBtn").onclick = async () => {
       const part = await fetchProps(m.modelId, m.ids, (n) => {
         done += n; status(`Reading properties… ${done} / ${total}`);
       });
-      cache.push(...part);
+      // Append one by one: push(...part) passes every item as a function argument
+      // and overflows the call stack on large models.
+      for (const o of part) cache.push(o);
     }
 
     // Build the property list from what actually exists, most common first.
