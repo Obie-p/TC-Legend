@@ -454,7 +454,7 @@ $("resetBtn").onclick = async () => {
 // Trimble's servers don't allow calls straight from a github.io page (CORS),
 // so requests go through your Cloudflare Worker (proxy-worker.js).
 // Paste your Worker's address here, without a trailing slash:
-const PROXY = "https://YOUR-WORKER.workers.dev";
+const PROXY = "https://tc-legend-proxy.r-pagtalunan.workers.dev";
 
 const MFS_HOSTS = {
   northamerica: PROXY + "/wf11",
