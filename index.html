@@ -60,6 +60,9 @@
     <button id="showAllBtn">Show all</button>
     <button id="hideUnlistedBtn" title="Hide objects without this property">Hide others</button>
   </div>
+  <hr style="margin:18px 0 8px;border:none;border-top:1px solid var(--border)">
+  <button id="orgTestBtn">Test Organizer access</button>
+  <pre id="orgOut" style="white-space:pre-wrap;font-size:11px;background:#f5f6f7;padding:6px;border-radius:4px;display:none;max-height:260px;overflow:auto"></pre>
   <div id="version" style="margin-top:16px;color:#9aa0a6;font-size:11px"></div>
 
 <script>
@@ -74,7 +77,7 @@ const PALETTE = [
   "#F0E442", "#7F3C8D", "#11A579", "#E73F74", "#3969AC", "#80BA5A",
   "#F2B701", "#008695", "#A5AA99", "#CF1C90"
 ];
-const VERSION = "1.3";        // shown in the panel so you can tell which file is running
+const VERSION = "1.4";        // shown in the panel so you can tell which file is running
 const BATCH = 200;            // runtime ids per getObjectProperties call
 
 let api = null;
@@ -105,7 +108,14 @@ function fail(step, e) {
   }
 })();
 
+let accessToken = null;
+let tokenWaiters = [];
+
 function onEvent(event, args) {
+  if (event === "extension.accessToken") {
+    accessToken = args && args.data !== undefined ? args.data : args;
+    tokenWaiters.forEach((r) => r(accessToken)); tokenWaiters = [];
+  }
   // Models loaded/unloaded change the object set, so the cache goes stale.
   if (event && event.startsWith("viewer.onModel")) {
     cache = [];
@@ -436,6 +446,115 @@ $("resetBtn").onclick = async () => {
   $("legend").innerHTML = ""; $("legendTitle").textContent = "";
   $("legendActions").style.display = "none";
   status(lastKeep ? "Legend cleared (existing colours kept)." : "Colours reset.");
+};
+
+/* ---------- Organizer test (v1.4) ----------
+   Reads Organizer groups through the Model Feature Service to see whether
+   subgroup colours come back. Prints everything to the console (F12). */
+const MFS_HOSTS = {
+  northamerica: "https://model-wf11.connect.trimble.com",
+  europe:       "https://model-wf21.connect.trimble.com",
+  asia:         "https://model-wf31.connect.trimble.com",
+  australia:    "https://model-wf32.connect.trimble.com"
+};
+
+function orgLog(line) {
+  const el = $("orgOut"); el.style.display = "block";
+  el.textContent += line + "\n"; el.scrollTop = el.scrollHeight;
+}
+
+function looksLikeToken(v) { return typeof v === "string" && v.length > 100; }
+
+async function getToken() {
+  if (looksLikeToken(accessToken)) return accessToken;
+  const r = await api.extension.requestPermission("accesstoken");
+  console.log("[Colour Legend] requestPermission ->", r);
+  if (looksLikeToken(r)) return (accessToken = r);
+  if (r === "denied") throw new Error("Access token permission was denied.");
+  // Otherwise Connect asks the user and sends the token via the extension.accessToken event.
+  orgLog("Waiting for you to allow access in Connect…");
+  return await new Promise((resolve, reject) => {
+    tokenWaiters.push(resolve);
+    setTimeout(() => reject(new Error("No access token received within 60 s.")), 60000);
+  });
+}
+
+async function mfsGet(host, path, token) {
+  const res = await fetch(host + path, { headers: { Authorization: "Bearer " + token, Accept: "application/json" } });
+  const text = await res.text();
+  let body; try { body = JSON.parse(text); } catch (_) { body = text; }
+  return { ok: res.ok, status: res.status, body };
+}
+
+function pickHosts(location) {
+  const key = String(location || "").toLowerCase().replace(/[^a-z]/g, "");
+  for (const [k, h] of Object.entries(MFS_HOSTS)) if (key.includes(k) || k.includes(key) && key) return [h];
+  return Object.values(MFS_HOSTS); // unknown: try them all
+}
+
+const items = (b) => (Array.isArray(b) ? b : (b && (b.items || b.data || b.results)) || []);
+
+$("orgTestBtn").onclick = async () => {
+  if (!api) return;
+  $("orgOut").textContent = "";
+  $("orgTestBtn").disabled = true;
+  let step = "Getting project";
+  try {
+    const project = await api.project.getProject();
+    console.log("[Colour Legend] project", project);
+    orgLog(`Project: ${project.name || ""} (${project.id}), location: ${project.location || "unknown"}`);
+
+    step = "Getting access token";
+    const token = await getToken();
+    orgLog("Access token: OK");
+
+    step = "Finding region";
+    let host = null, groupsRes = null;
+    for (const h of pickHosts(project.location)) {
+      try {
+        const r = await mfsGet(h, `/projects/${project.id}/ruleBasedGroups?pageSize=50`, token);
+        console.log("[Colour Legend] ruleBasedGroups from", h, r);
+        if (r.ok) { host = h; groupsRes = r; break; }
+        orgLog(`${h}: HTTP ${r.status}`);
+      } catch (e) {
+        orgLog(`${h}: ${e.message} (often CORS or network)`);
+      }
+    }
+    if (!host) throw new Error("No region answered. See console for details.");
+    orgLog(`Region: ${host}`);
+
+    const groups = items(groupsRes.body);
+    orgLog(`Rule-based groups: ${groups.length}`);
+    for (const g of groups.slice(0, 10)) orgLog(`  • ${g.name}  [id ${g.id}]  coloredLevel=${g.coloredHierarchyLevel}`);
+
+    if (groups.length) {
+      step = "Reading subgroups";
+      const g = groups[0];
+      let r = await mfsGet(host, `/projects/${project.id}/ruleBasedGroups/${g.id}/subgroups?pageSize=50&fields=color,count,visible,links`, token);
+      if (!r.ok) {
+        console.warn("[Colour Legend] subgroups with fields failed, retrying without", r);
+        r = await mfsGet(host, `/projects/${project.id}/ruleBasedGroups/${g.id}/subgroups?pageSize=50`, token);
+      }
+      console.log("[Colour Legend] subgroups of", g.name, r);
+      if (!r.ok) throw new Error(`Subgroups HTTP ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
+      const subs = items(r.body);
+      orgLog(`\nSubgroups of "${g.name}": ${subs.length}`);
+      for (const sg of subs.slice(0, 15)) {
+        const links = sg.links || [];
+        orgLog(`  • ${(sg.parentNames || []).concat(sg.name || "").join(" / ")}  colour=${sg.color || "—"}  count=${sg.count ?? "?"}  links=${links.length}`);
+      }
+      const withLinks = subs.find((x) => (x.links || []).length);
+      if (withLinks) orgLog(`\nSample link: ${withLinks.links[0]}`);
+      else if (subs[0] && subs[0].linksUrl) orgLog(`\nLinks come via linksUrl: ${subs[0].linksUrl}`);
+    }
+
+    orgLog("\nDone. Copy this box (and any red console lines) back to Claude.");
+  } catch (e) {
+    console.error("[Colour Legend] Organizer test: " + step, e);
+    orgLog(`\n${step} failed: ${e && e.message ? e.message : e}`);
+  } finally {
+    $("orgTestBtn").disabled = false;
+  }
 };
 </script>
 </body>
