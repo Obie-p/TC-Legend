@@ -1,8 +1,8 @@
 {
   "title": "Colour Legend",
   "description": "Colour model objects by a property value and show a matching legend.",
-  "icon": "https://YOUR-HOST/tc-legend/icon.png",
-  "url": "https://YOUR-HOST/tc-legend/index.html",
-  "infoUrl": "https://YOUR-HOST/tc-legend/index.html",
+  "icon": "https://Obie-p/tc-legend/icon.png",
+  "url": "https://Obie-p/tc-legend/index.html",
+  "infoUrl": "https://Obie-p/tc-legend/index.html",
   "extensionType": ["3dviewer"]
 }
