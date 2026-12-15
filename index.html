@@ -1,0 +1,386 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Colour Legend</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://components.connect.trimble.com/trimble-connect-workspace-api/index.js"></script>
+<style>
+  :root { --border:#d6d9de; --muted:#6a6f78; --accent:#0063a3; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:12px; font:13px/1.4 "Segoe UI", Roboto, Arial, sans-serif; color:#252a2e; }
+  h1 { font-size:15px; margin:0 0 10px; }
+  label { display:block; font-weight:600; margin:10px 0 4px; }
+  select, button { width:100%; padding:6px 8px; font:inherit; border:1px solid var(--border); border-radius:4px; background:#fff; }
+  button { cursor:pointer; margin-top:8px; }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); }
+  button:disabled { opacity:.5; cursor:default; }
+  .row { display:flex; gap:6px; } .row button { flex:1; }
+  #status { color:var(--muted); margin:10px 0; min-height:18px; }
+  #legend { list-style:none; padding:0; margin:12px 0 0; border-top:1px solid var(--border); }
+  #legend li { display:flex; align-items:center; gap:8px; padding:6px 2px; border-bottom:1px solid var(--border); }
+  #legend li.hidden-group { opacity:.45; }
+  .swatch { width:18px; height:18px; border-radius:3px; border:1px solid rgba(0,0,0,.25); flex:none; }
+  .val { flex:1; word-break:break-word; }
+  .count { color:var(--muted); font-variant-numeric:tabular-nums; }
+  #legend input { margin:0; }
+  #legendTitle { font-weight:600; margin-top:14px; }
+  label.inline { font-weight:400; display:flex; gap:6px; align-items:center; }
+  .val[contenteditable="true"] { border-bottom:1px dashed var(--border); outline:none; }
+  .mixed { font-size:11px; color:#b25000; }
+  .swatch.unknown { background:repeating-linear-gradient(45deg,#ccc 0 4px,#fff 4px 8px) !important; }
+</style>
+</head>
+<body>
+  <h1>Colour Legend</h1>
+
+  <button id="scanBtn" class="primary">1. Scan loaded models</button>
+
+  <label for="propSelect">Colour by property</label>
+  <select id="propSelect" disabled><option>Scan first…</option></select>
+
+  <label class="inline"><input type="checkbox" id="keepColours"> Keep existing colours (read them from the view)</label>
+
+  <div class="row">
+    <button id="applyBtn" class="primary" disabled>2. Build legend</button>
+    <button id="resetBtn">Reset</button>
+  </div>
+
+  <div id="status"></div>
+  <div id="legendTitle"></div>
+  <ul id="legend"></ul>
+  <div class="row" id="legendActions" style="display:none">
+    <button id="showAllBtn">Show all</button>
+    <button id="hideUnlistedBtn" title="Hide objects without this property">Hide others</button>
+  </div>
+
+<script>
+/* ------------------------------------------------------------------
+   Trimble Connect 3D Viewer extension: colour objects by a property
+   value and show a matching legend in the side panel.
+   ------------------------------------------------------------------ */
+
+// Colour-blind-friendly categorical palette (extend if you need more groups).
+const PALETTE = [
+  "#0072B2", "#E69F00", "#009E73", "#D55E00", "#CC79A7", "#56B4E9",
+  "#F0E442", "#7F3C8D", "#11A579", "#E73F74", "#3969AC", "#80BA5A",
+  "#F2B701", "#008695", "#A5AA99", "#CF1C90"
+];
+const BATCH = 500;          // runtime ids per getObjectProperties call
+const SAMPLE_PER_MODEL = 300; // objects sampled when discovering property names
+
+let api = null;
+const CURRENT_COLOUR = "__current_colour__"; // dropdown choice: group by the colour itself
+let cache = [];   // [{ modelId, id, color, props: Map<"Set.Prop", value> }]
+let groups = [];  // [{ value, color, ids: Map<modelId, number[]>, count, visible }]
+let ungrouped = new Map(); // modelId -> ids without the chosen property
+let lastKeep = false;      // last legend was built from existing colours
+
+const $ = (id) => document.getElementById(id);
+const status = (msg) => { $("status").textContent = msg; };
+
+/* ---------- connect ---------- */
+(async function init() {
+  try {
+    api = await WorkspaceAPI.connect(window.parent, onEvent, 30000);
+    status("Connected. Load your models, then click Scan.");
+  } catch (e) {
+    status("Could not connect to Trimble Connect: " + e);
+  }
+})();
+
+function onEvent(event, args) {
+  // Models loaded/unloaded change the object set, so the cache goes stale.
+  if (event && event.startsWith("viewer.onModel")) {
+    cache = [];
+    status("Models changed. Scan again to refresh.");
+  }
+}
+
+/* ---------- helpers ---------- */
+function chunk(arr, n) {
+  const out = [];
+  for (let i = 0; i < arr.length; i += n) out.push(arr.slice(i, i + n));
+  return out;
+}
+
+function flattenProps(objProps) {
+  const map = new Map();
+  for (const set of objProps.properties || []) {
+    for (const p of set.properties || []) {
+      if (p && p.name != null && p.value !== undefined && p.value !== null && p.value !== "") {
+        map.set(`${set.name}.${p.name}`, p.value);
+      }
+    }
+  }
+  if (objProps.class) map.set("(Object).Class", objProps.class);
+  return map;
+}
+
+async function getAllObjectIds() {
+  // No selector = every object in the loaded models.
+  const modelObjects = await api.viewer.getObjects();
+  return modelObjects.map((m) => ({
+    modelId: m.modelId,
+    ids: (m.objects || []).map((o) => o.id)
+  })).filter((m) => m.ids.length);
+}
+
+async function fetchProps(modelId, ids, onProgress) {
+  const results = [];
+  for (const part of chunk(ids, BATCH)) {
+    const props = await api.viewer.getObjectProperties(modelId, part);
+    for (const op of props) results.push({ modelId, id: op.id, color: op.color, props: flattenProps(op) });
+    onProgress && onProgress(part.length);
+  }
+  return results;
+}
+
+/* ---------- current colours ---------- */
+// The viewer reports a colour string per object. Its exact format isn't documented,
+// so accept "#RRGGBB", "#RRGGBBAA", or anything CSS understands (rgb()/rgba()).
+function normaliseColour(c) {
+  if (c == null || c === "") return null;
+  if (typeof c === "object" && "r" in c) {               // ColorRGBA {r,g,b,a} 0-255
+    const h = (n) => Math.round(n).toString(16).padStart(2, "0");
+    return `#${h(c.r)}${h(c.g)}${h(c.b)}`.toUpperCase();
+  }
+  let s = String(c).trim();
+  if (/^#?[0-9a-f]{8}$/i.test(s)) s = s.replace("#", "").slice(0, 6); // drop alpha
+  if (/^#?[0-9a-f]{6}$/i.test(s)) return ("#" + s.replace("#", "")).toUpperCase();
+  return s; // let CSS try (e.g. "rgb(…)")
+}
+
+// Read colours as they are right now (they may have changed since the scan).
+// getObjects() is cheap and returns ObjectProperties, which carry `color`.
+// If it doesn't fill colour in, fall back to what getObjectProperties gave at scan time.
+async function readCurrentColours() {
+  const map = new Map(); // "modelId:id" -> colour
+  try {
+    const modelObjects = await api.viewer.getObjects();
+    for (const m of modelObjects) for (const o of m.objects || []) {
+      const c = normaliseColour(o.color);
+      if (c) map.set(`${m.modelId}:${o.id}`, c);
+    }
+  } catch (_) { /* fall through to cache */ }
+  if (!map.size) {
+    // Re-read properties for colour only, in batches, so overrides made after the scan show up.
+    const byModel = new Map();
+    for (const o of cache) {
+      if (!byModel.has(o.modelId)) byModel.set(o.modelId, []);
+      byModel.get(o.modelId).push(o.id);
+    }
+    for (const [modelId, ids] of byModel) {
+      for (const part of chunk(ids, BATCH)) {
+        const props = await api.viewer.getObjectProperties(modelId, part);
+        for (const op of props) {
+          const c = normaliseColour(op.color);
+          if (c) map.set(`${modelId}:${op.id}`, c);
+        }
+      }
+    }
+  }
+  return map;
+}
+
+// Most common colour in a group, and whether the group is mixed.
+function dominantColour(idMap, colours) {
+  const freq = new Map();
+  for (const [modelId, ids] of idMap) for (const id of ids) {
+    const c = colours.get(`${modelId}:${id}`) || null;
+    freq.set(c, (freq.get(c) || 0) + 1);
+  }
+  const sorted = [...freq.entries()].sort((a, b) => b[1] - a[1]);
+  return { color: sorted.length ? sorted[0][0] : null, mixed: sorted.length > 1 };
+}
+
+/* ---------- step 1: scan ---------- */
+$("scanBtn").onclick = async () => {
+  if (!api) return;
+  $("scanBtn").disabled = true;
+  try {
+    status("Reading objects…");
+    const models = await getAllObjectIds();
+    if (!models.length) { status("No objects found. Load a model in the 3D viewer first."); return; }
+
+    const total = models.reduce((s, m) => s + m.ids.length, 0);
+    let done = 0;
+    cache = [];
+    for (const m of models) {
+      const part = await fetchProps(m.modelId, m.ids, (n) => {
+        done += n; status(`Reading properties… ${done} / ${total}`);
+      });
+      cache.push(...part);
+    }
+
+    // Build the property list from what actually exists, most common first.
+    const freq = new Map();
+    for (const o of cache) for (const k of o.props.keys()) freq.set(k, (freq.get(k) || 0) + 1);
+    const keys = [...freq.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+
+    const sel = $("propSelect");
+    sel.innerHTML = "";
+    const cc = document.createElement("option");
+    cc.value = CURRENT_COLOUR; cc.textContent = "(Current colour in view)";
+    sel.appendChild(cc);
+    for (const [k, n] of keys) {
+      const opt = document.createElement("option");
+      opt.value = k; opt.textContent = `${k}  (${n})`;
+      sel.appendChild(opt);
+    }
+    sel.disabled = false;
+    $("applyBtn").disabled = false;
+    status(`Scanned ${cache.length} objects in ${models.length} model(s). Pick a property.`);
+  } catch (e) {
+    status("Scan failed: " + e);
+  } finally {
+    $("scanBtn").disabled = false;
+  }
+};
+
+/* ---------- step 2: apply colours + build legend ---------- */
+$("applyBtn").onclick = async () => {
+  const key = $("propSelect").value;
+  if (!key || !cache.length) return;
+  const byColour = key === CURRENT_COLOUR;
+  const keep = byColour || $("keepColours").checked;
+  $("applyBtn").disabled = true;
+  try {
+    let colours = null;
+    if (keep) {
+      status("Reading current colours…");
+      colours = await readCurrentColours();
+      if (!colours.size) {
+        status("The viewer didn't report any object colours, so they can't be read. Untick 'Keep existing colours' to assign new ones.");
+        return;
+      }
+    }
+
+    // Group objects by value (or by colour).
+    const byValue = new Map();
+    ungrouped = new Map();
+    for (const o of cache) {
+      const v = byColour ? colours.get(`${o.modelId}:${o.id}`) : o.props.get(key);
+      if (v === undefined) {
+        if (!ungrouped.has(o.modelId)) ungrouped.set(o.modelId, []);
+        ungrouped.get(o.modelId).push(o.id);
+        continue;
+      }
+      const label = String(v);
+      if (!byValue.has(label)) byValue.set(label, new Map());
+      const m = byValue.get(label);
+      if (!m.has(o.modelId)) m.set(o.modelId, []);
+      m.get(o.modelId).push(o.id);
+    }
+
+    // Natural sort so "2" comes before "10".
+    const labels = [...byValue.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    if (!keep && labels.length > PALETTE.length) {
+      status(`Note: ${labels.length} values but ${PALETTE.length} colours; colours will repeat.`);
+    }
+
+    groups = labels.map((label, i) => {
+      const ids = byValue.get(label);
+      let count = 0; for (const arr of ids.values()) count += arr.length;
+      if (keep) {
+        const d = byColour ? { color: label, mixed: false } : dominantColour(ids, colours);
+        return { value: label, color: d.color, mixed: d.mixed, ids, count, visible: true };
+      }
+      return { value: label, color: PALETTE[i % PALETTE.length], mixed: false, ids, count, visible: true };
+    });
+
+    if (!keep) {
+      // Reset first so objects from a previous run don't keep old colours.
+      await api.viewer.setObjectState(undefined, { color: "reset", visible: "reset" });
+      for (const g of groups) {
+        await api.viewer.setObjectState(toSelector(g.ids), { color: g.color });
+      }
+    }
+
+    lastKeep = keep;
+    renderLegend(byColour ? "Current colours" : key, byColour);
+    const n = groups.reduce((s, g) => s + g.count, 0);
+    if (keep) {
+      const mixed = groups.filter((g) => g.mixed).length;
+      status(`Legend built from existing colours: ${groups.length} groups, ${n} objects.` +
+        (mixed ? ` ${mixed} group(s) contain more than one colour; the most common one is shown.` : "") +
+        (byColour ? " Click a label to rename it." : ""));
+    } else if (labels.length <= PALETTE.length) {
+      status(`Coloured ${n} objects in ${groups.length} groups.`);
+    }
+  } catch (e) {
+    status("Apply failed: " + e);
+  } finally {
+    $("applyBtn").disabled = false;
+  }
+};
+
+function toSelector(idMap) {
+  return {
+    modelObjectIds: [...idMap.entries()].map(([modelId, objectRuntimeIds]) => ({ modelId, objectRuntimeIds }))
+  };
+}
+
+function renderLegend(key, editableLabels) {
+  $("legendTitle").textContent = key;
+  const ul = $("legend");
+  ul.innerHTML = "";
+  for (const g of groups) {
+    const li = document.createElement("li");
+    li.innerHTML = `
+      <input type="checkbox" checked title="Show / hide">
+      <span class="swatch"></span>
+      <span class="val"></span>
+      <span class="count">${g.count}</span>`;
+    const sw = li.querySelector(".swatch");
+    if (g.color) { sw.style.background = g.color; sw.title = g.color; }
+    else { sw.classList.add("unknown"); sw.title = "Colour not reported"; }
+    const val = li.querySelector(".val");
+    val.textContent = g.value; // textContent: values come from the model
+    if (g.mixed) {
+      const m = document.createElement("div");
+      m.className = "mixed"; m.textContent = "mixed colours";
+      val.appendChild(m);
+    }
+    if (editableLabels) {
+      // Colour groups have no meaningful name yet, so let the user type one.
+      val.contentEditable = "true";
+      val.title = "Click to rename";
+      val.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); val.blur(); } };
+    }
+    li.querySelector("input").onchange = async (ev) => {
+      g.visible = ev.target.checked;
+      li.classList.toggle("hidden-group", !g.visible);
+      await api.viewer.setObjectState(toSelector(g.ids), { visible: g.visible });
+    };
+    ul.appendChild(li);
+  }
+  $("legendActions").style.display = groups.length ? "flex" : "none";
+}
+
+/* ---------- legend actions ---------- */
+$("showAllBtn").onclick = async () => {
+  await api.viewer.setObjectState(undefined, { visible: "reset" });
+  groups.forEach((g) => (g.visible = true));
+  document.querySelectorAll("#legend li").forEach((li) => {
+    li.classList.remove("hidden-group");
+    li.querySelector("input").checked = true;
+  });
+};
+
+$("hideUnlistedBtn").onclick = async () => {
+  if (ungrouped.size) await api.viewer.setObjectState(toSelector(ungrouped), { visible: false });
+};
+
+$("resetBtn").onclick = async () => {
+  if (!api) return;
+  // If the legend only read existing colours, don't wipe them: just restore visibility.
+  await api.viewer.setObjectState(undefined, lastKeep ? { visible: "reset" } : { color: "reset", visible: "reset" });
+  groups = []; ungrouped = new Map();
+  $("legend").innerHTML = ""; $("legendTitle").textContent = "";
+  $("legendActions").style.display = "none";
+  status(lastKeep ? "Legend cleared (existing colours kept)." : "Colours reset.");
+};
+</script>
+</body>
+</html>
