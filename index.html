@@ -34,7 +34,14 @@
 <body>
   <h1>Colour Legend</h1>
 
-  <button id="scanBtn" class="primary">1. Scan loaded models</button>
+  <label for="scopeSelect">Objects to include</label>
+  <select id="scopeSelect">
+    <option value="visible" selected>Visible objects</option>
+    <option value="selected">Selected objects</option>
+    <option value="all">All objects in loaded models</option>
+  </select>
+
+  <button id="scanBtn" class="primary">1. Scan</button>
 
   <label for="propSelect">Colour by property</label>
   <select id="propSelect" disabled><option>Scan first…</option></select>
@@ -53,6 +60,7 @@
     <button id="showAllBtn">Show all</button>
     <button id="hideUnlistedBtn" title="Hide objects without this property">Hide others</button>
   </div>
+  <div id="version" style="margin-top:16px;color:#9aa0a6;font-size:11px"></div>
 
 <script>
 /* ------------------------------------------------------------------
@@ -66,8 +74,8 @@ const PALETTE = [
   "#F0E442", "#7F3C8D", "#11A579", "#E73F74", "#3969AC", "#80BA5A",
   "#F2B701", "#008695", "#A5AA99", "#CF1C90"
 ];
-const BATCH = 500;          // runtime ids per getObjectProperties call
-const SAMPLE_PER_MODEL = 300; // objects sampled when discovering property names
+const VERSION = "1.3";        // shown in the panel so you can tell which file is running
+const BATCH = 200;            // runtime ids per getObjectProperties call
 
 let api = null;
 const CURRENT_COLOUR = "__current_colour__"; // dropdown choice: group by the colour itself
@@ -75,9 +83,15 @@ let cache = [];   // [{ modelId, id, color, props: Map<"Set.Prop", value> }]
 let groups = [];  // [{ value, color, ids: Map<modelId, number[]>, count, visible }]
 let ungrouped = new Map(); // modelId -> ids without the chosen property
 let lastKeep = false;      // last legend was built from existing colours
+let lastScope = "visible"; // scope used by the last scan
 
 const $ = (id) => document.getElementById(id);
 const status = (msg) => { $("status").textContent = msg; };
+$("version").textContent = "Colour Legend v" + VERSION;
+function fail(step, e) {
+  console.error("[Colour Legend] " + step, e);
+  status(`${step} failed: ${e && e.message ? e.message : e}`);
+}
 
 /* ---------- connect ---------- */
 (async function init() {
@@ -119,13 +133,43 @@ function flattenProps(objProps) {
   return map;
 }
 
-async function getAllObjectIds() {
-  // No selector = every object in the loaded models.
-  const modelObjects = await api.viewer.getObjects();
-  return modelObjects.map((m) => ({
-    modelId: m.modelId,
-    ids: (m.objects || []).map((o) => o.id)
-  })).filter((m) => m.ids.length);
+// Objects in scope, per model: [{ modelId, ids: number[], colours: Map<id, colour> }]
+// Asks model by model so one huge response doesn't have to cross the iframe at once.
+async function getScopedObjects(scope) {
+  const state = scope === "visible" ? { visible: true } : undefined;
+  const sel = (extra) => (scope === "selected" ? { ...extra, selected: true } : extra);
+
+  let modelIds = [];
+  try {
+    const models = await api.viewer.getModels("loaded");
+    modelIds = (models || []).map((m) => m.id || m.versionId).filter(Boolean);
+  } catch (_) { /* older API: fall back to one call */ }
+
+  const responses = [];
+  if (modelIds.length) {
+    for (const modelId of modelIds) {
+      const r = await api.viewer.getObjects(sel({ modelObjectIds: [{ modelId }] }), state);
+      for (const m of r || []) responses.push(m);
+    }
+  }
+  if (!responses.some((m) => (m.objects || []).length)) {
+    // Per-model call unsupported or returned nothing: ask for everything in one go.
+    responses.length = 0;
+    const r = await api.viewer.getObjects(scope === "selected" ? { selected: true } : undefined, state);
+    for (const m of r || []) responses.push(m);
+  }
+
+  const out = new Map();
+  for (const m of responses) {
+    if (!out.has(m.modelId)) out.set(m.modelId, { modelId: m.modelId, ids: [], colours: new Map() });
+    const entry = out.get(m.modelId);
+    for (const o of m.objects || []) {
+      entry.ids.push(o.id);
+      const c = normaliseColour(o.color);
+      if (c) entry.colours.set(o.id, c);
+    }
+  }
+  return [...out.values()].filter((m) => m.ids.length);
 }
 
 async function fetchProps(modelId, ids, onProgress) {
@@ -159,14 +203,12 @@ function normaliseColour(c) {
 async function readCurrentColours() {
   const map = new Map(); // "modelId:id" -> colour
   try {
-    const modelObjects = await api.viewer.getObjects();
-    for (const m of modelObjects) for (const o of m.objects || []) {
-      const c = normaliseColour(o.color);
-      if (c) map.set(`${m.modelId}:${o.id}`, c);
+    for (const m of await getScopedObjects(lastScope)) {
+      for (const [id, c] of m.colours) map.set(`${m.modelId}:${id}`, c);
     }
-  } catch (_) { /* fall through to cache */ }
+  } catch (e) { console.warn("[Colour Legend] getObjects colours", e); }
   if (!map.size) {
-    // Re-read properties for colour only, in batches, so overrides made after the scan show up.
+    // Fall back to getObjectProperties, in batches, for the scanned objects.
     const byModel = new Map();
     for (const o of cache) {
       if (!byModel.has(o.modelId)) byModel.set(o.modelId, []);
@@ -200,10 +242,19 @@ function dominantColour(idMap, colours) {
 $("scanBtn").onclick = async () => {
   if (!api) return;
   $("scanBtn").disabled = true;
+  let step = "Listing objects";
   try {
+    const scope = $("scopeSelect").value;
     status("Reading objects…");
-    const models = await getAllObjectIds();
-    if (!models.length) { status("No objects found. Load a model in the 3D viewer first."); return; }
+    const models = await getScopedObjects(scope);
+    if (!models.length) {
+      status(scope === "selected" ? "Nothing selected. Select objects in the viewer first."
+           : scope === "visible" ? "No visible objects found. Load a model or show some objects first."
+           : "No objects found. Load a model in the 3D viewer first.");
+      return;
+    }
+    lastScope = scope;
+    step = "Reading properties";
 
     const total = models.reduce((s, m) => s + m.ids.length, 0);
     let done = 0;
@@ -234,9 +285,10 @@ $("scanBtn").onclick = async () => {
     }
     sel.disabled = false;
     $("applyBtn").disabled = false;
+    step = "Building property list";
     status(`Scanned ${cache.length} objects in ${models.length} model(s). Pick a property.`);
   } catch (e) {
-    status("Scan failed: " + e);
+    fail(step, e);
   } finally {
     $("scanBtn").disabled = false;
   }
@@ -313,7 +365,7 @@ $("applyBtn").onclick = async () => {
       status(`Coloured ${n} objects in ${groups.length} groups.`);
     }
   } catch (e) {
-    status("Apply failed: " + e);
+    fail("Build legend", e);
   } finally {
     $("applyBtn").disabled = false;
   }
