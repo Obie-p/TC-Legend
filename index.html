@@ -82,7 +82,9 @@ const status = (msg) => { $("status").textContent = msg; };
 /* ---------- connect ---------- */
 (async function init() {
   try {
-    api = await WorkspaceAPI.connect(window.parent, onEvent, 30000);
+    const WS = window.TrimbleConnectWorkspace || window.WorkspaceAPI;
+    if (!WS) throw new Error("Workspace API script did not load (check the script URL and network).");
+    api = await WS.connect(window.parent, onEvent, 30000);
     status("Connected. Load your models, then click Scan.");
   } catch (e) {
     status("Could not connect to Trimble Connect: " + e);
